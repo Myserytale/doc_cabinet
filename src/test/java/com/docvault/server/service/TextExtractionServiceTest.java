@@ -46,4 +46,18 @@ class TextExtractionServiceTest {
         assertNotNull(extracted);
         assertEquals("", extracted);
     }
+
+    @Test
+    void shouldGracefullyTruncateOversizedContentWithoutThrowing(@TempDir Path tempDir) throws Exception {
+        TextExtractionService limitedExtractor = new TextExtractionService(50);
+        Path largeFile = tempDir.resolve("large.txt");
+        Files.writeString(largeFile, "DocVault oversized text content ".repeat(100));
+
+        String extracted = limitedExtractor.extractText(largeFile);
+
+        assertNotNull(extracted);
+        assertFalse(extracted.isEmpty());
+        assertTrue(extracted.length() <= 50, "Extracted content should be truncated to at most 50 characters");
+        assertTrue(extracted.startsWith("DocVault"));
+    }
 }

@@ -1,0 +1,15 @@
+.git
+.gradle
+.aider*
+.idea
+.vscode
+.settings
+.classpath
+.project
+build
+bin
+out
+data
+.env
+frontend/node_modules
+frontend/dist

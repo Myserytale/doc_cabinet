@@ -1,24 +1,29 @@
 package com.docvault.server.service;
 
 import com.docvault.server.dto.IndexedDocument;
+import com.docvault.server.model.Category;
 import com.docvault.server.model.Document;
 import com.docvault.server.repository.DocumentRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 
 @Service
 public class DocumentProcessingService {
@@ -30,17 +35,39 @@ public class DocumentProcessingService {
     private final TextExtractionService textExtractionService;
     private final SearchService searchService;
     private final CategorizationService categorizationService;
+    private final Executor documentTaskExecutor;
+    private final boolean recoverOnStartup;
 
     public DocumentProcessingService(DocumentRepository documentRepository,
                                      StorageService storageService,
                                      TextExtractionService textExtractionService,
                                      SearchService searchService,
-                                     CategorizationService categorizationService) {
+                                     CategorizationService categorizationService,
+                                     @Qualifier("documentTaskExecutor") Executor documentTaskExecutor,
+                                     @Value("${docvault.processing.recover-on-startup:true}") boolean recoverOnStartup) {
         this.documentRepository = documentRepository;
         this.storageService = storageService;
         this.textExtractionService = textExtractionService;
         this.searchService = searchService;
         this.categorizationService = categorizationService;
+        this.documentTaskExecutor = documentTaskExecutor;
+        this.recoverOnStartup = recoverOnStartup;
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void recoverIncompleteDocuments() {
+        if (!recoverOnStartup) {
+            return;
+        }
+        List<Document> incomplete = documentRepository.findByStatusIn(List.of("PENDING", "PROCESSING"));
+        if (incomplete.isEmpty()) {
+            return;
+        }
+        log.info("Recovering {} incomplete document(s) left in PENDING/PROCESSING state", incomplete.size());
+        for (Document doc : incomplete) {
+            UUID id = doc.getId();
+            documentTaskExecutor.execute(() -> processDocument(id));
+        }
     }
 
     @Async("documentTaskExecutor")
@@ -60,24 +87,15 @@ public class DocumentProcessingService {
         document.setUpdatedAt(OffsetDateTime.now());
         documentRepository.save(document);
 
-        Path tempFile = null;
         try {
-            tempFile = Files.createTempFile("docvault-extract-", ".tmp");
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            Path storedFile = storageService.getFilePath(document.getStoragePath());
+            String checksum = computeSha256(storedFile);
 
-            try (InputStream fileStream = storageService.getFile(document.getStoragePath());
-                 DigestInputStream dis = new DigestInputStream(fileStream, digest);
-                 OutputStream out = Files.newOutputStream(tempFile)) {
-                dis.transferTo(out);
-            }
-
-            String checksum = HexFormat.of().formatHex(digest.digest());
-
-            // Extract text with Apache Tika
-            String extractedText = textExtractionService.extractText(tempFile);
+            // Extract text directly from stored file without duplicating to /tmp
+            String extractedText = textExtractionService.extractText(storedFile);
 
             // Auto-categorize document if not already assigned
-            com.docvault.server.model.Category category = document.getCategory();
+            Category category = document.getCategory();
             if (category == null) {
                 category = categorizationService.classifyAndAssign(
                         document.getUser(),
@@ -118,14 +136,18 @@ public class DocumentProcessingService {
             document.setErrorMessage(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
             document.setUpdatedAt(OffsetDateTime.now());
             documentRepository.save(document);
-        } finally {
-            if (tempFile != null) {
-                try {
-                    Files.deleteIfExists(tempFile);
-                } catch (Exception e) {
-                    log.warn("Failed to delete temporary file {}: {}", tempFile, e.getMessage());
-                }
+        }
+    }
+
+    private String computeSha256(Path filePath) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] buffer = new byte[8192];
+        try (InputStream is = Files.newInputStream(filePath)) {
+            int bytesRead;
+            while ((bytesRead = is.read(buffer)) != -1) {
+                digest.update(buffer, 0, bytesRead);
             }
         }
+        return HexFormat.of().formatHex(digest.digest());
     }
 }

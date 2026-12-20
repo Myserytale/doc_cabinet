@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Search,
   Upload,
@@ -10,6 +10,7 @@ import {
   Sparkles,
   Inbox,
   AlertCircle,
+  AlertTriangle,
   Folder,
   FolderOpen,
   Tag,
@@ -19,9 +20,11 @@ import {
   CheckSquare,
   Square,
   ChevronRight,
-  Layers
+  ChevronLeft,
+  Layers,
+  ArrowUpDown,
 } from 'lucide-react';
-import { api, getStoredUsername, clearAuthSession } from './api';
+import { api, getStoredUsername } from './api';
 import { Navbar } from './components/Navbar';
 import { AuthModal } from './components/AuthModal';
 import { UploadModal } from './components/UploadModal';
@@ -31,6 +34,7 @@ import { SearchResultCard } from './components/SearchResultCard';
 import { formatBytes } from './utils';
 
 const COLOR_PRESETS = ['#6366f1', '#10b981', '#3b82f6', '#8b5cf6', '#ec4899', '#f59e0b', '#06b6d4', '#ef4444'];
+const SEARCH_PAGE_SIZE = 20;
 
 function getEffectivePathPrefix(folder, subpath) {
   if (!folder) return null;
@@ -42,18 +46,22 @@ function getEffectivePathPrefix(folder, subpath) {
 }
 
 export default function App() {
-  const [username, setUsername] = useState(getStoredUsername());
+  const [username, setUsername] = useState(getStoredUsername);
   const [documents, setDocuments] = useState([]);
+  const [stats, setStats] = useState(null);
   const [categories, setCategories] = useState([]);
   const [folders, setFolders] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(() => Boolean(getStoredUsername()));
   const [refreshing, setRefreshing] = useState(false);
+  const [retryingFailed, setRetryingFailed] = useState(false);
   const [error, setError] = useState(null);
 
-  // Filters
+  // Filters & sorting
   const [selectedFolder, setSelectedFolder] = useState(null);
   const [selectedSubpath, setSelectedSubpath] = useState(null);
   const [selectedCategory, setSelectedCategory] = useState(null);
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [sortBy, setSortBy] = useState('newest');
 
   // Multi-selection
   const [selectedDocIds, setSelectedDocIds] = useState(new Set());
@@ -69,7 +77,9 @@ export default function App() {
   // Search state
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState(null);
+  const [searchPage, setSearchPage] = useState(0);
   const [isSearching, setIsSearching] = useState(false);
+  const searchInputRef = useRef(null);
 
   // Modals
   const [isUploadOpen, setIsUploadOpen] = useState(false);
@@ -81,14 +91,16 @@ export default function App() {
     if (!silent) setRefreshing(true);
     try {
       const effectivePrefix = getEffectivePathPrefix(selectedFolder, selectedSubpath);
-      const [docs, cats, flds] = await Promise.all([
+      const [docs, cats, flds, docStats] = await Promise.all([
         api.listDocuments(selectedCategory, effectivePrefix),
         api.getCategories(),
-        api.getFolders()
+        api.getFolders(),
+        api.getStats(),
       ]);
       setDocuments(docs || []);
       setCategories(cats || []);
       setFolders(flds || []);
+      setStats(docStats || null);
       setError(null);
     } catch (err) {
       if (err.message && err.message.includes('Session expired')) {
@@ -102,36 +114,78 @@ export default function App() {
     }
   }, [username, selectedCategory, selectedFolder, selectedSubpath]);
 
-  // Initial load
+  // Initial & filter-change load
   useEffect(() => {
-    if (username) {
-      setLoading(true);
-      loadData();
-    }
-  }, [username, loadData]);
+    if (!username) return;
+    let cancelled = false;
+    const effectivePrefix = getEffectivePathPrefix(selectedFolder, selectedSubpath);
+    Promise.all([
+      api.listDocuments(selectedCategory, effectivePrefix),
+      api.getCategories(),
+      api.getFolders(),
+      api.getStats(),
+    ])
+      .then(([docs, cats, flds, docStats]) => {
+        if (cancelled) return;
+        setDocuments(docs || []);
+        setCategories(cats || []);
+        setFolders(flds || []);
+        setStats(docStats || null);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err.message && err.message.includes('Session expired')) {
+          setUsername(null);
+        } else {
+          setError(err.message || 'Failed to load data');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
 
-  // Reset selection on filter change
-  useEffect(() => {
-    setSelectedDocIds(new Set());
-  }, [selectedCategory, selectedFolder, selectedSubpath]);
+    return () => {
+      cancelled = true;
+    };
+  }, [username, selectedCategory, selectedFolder, selectedSubpath]);
 
   // Unauthorized listener
   useEffect(() => {
     function handleUnauthorized() {
       setUsername(null);
       setDocuments([]);
+      setStats(null);
       setSearchResults(null);
     }
     window.addEventListener('docvault:unauthorized', handleUnauthorized);
     return () => window.removeEventListener('docvault:unauthorized', handleUnauthorized);
   }, []);
 
+  // Keyboard shortcut: "/" or Cmd/Ctrl+K to focus search
+  useEffect(() => {
+    if (!username) return;
+    function handleKeyDown(e) {
+      const tag = document.activeElement?.tagName;
+      const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (e.key === '/' && !isTyping) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [username]);
+
   // Auto-polling when documents are in PENDING or PROCESSING status
   useEffect(() => {
     if (!username) return;
-    const hasPendingOrProcessing = documents.some(
-      (d) => d.status === 'PENDING' || d.status === 'PROCESSING'
-    );
+    const hasPendingOrProcessing =
+      (stats?.processingDocuments || 0) > 0 ||
+      documents.some((d) => d.status === 'PENDING' || d.status === 'PROCESSING');
 
     if (!hasPendingOrProcessing) return;
 
@@ -140,7 +194,36 @@ export default function App() {
     }, 2500);
 
     return () => clearInterval(interval);
-  }, [documents, username, loadData]);
+  }, [documents, stats, username, loadData]);
+
+  // Filter selection helpers (reset selection directly on click instead of inside useEffect)
+  function selectAllDocuments() {
+    setSelectedFolder(null);
+    setSelectedSubpath(null);
+    setSelectedCategory(null);
+    setSelectedDocIds(new Set());
+  }
+
+  function selectFolder(folder) {
+    if (selectedFolder?.pathPrefix === folder?.pathPrefix) {
+      setSelectedFolder(null);
+      setSelectedSubpath(null);
+    } else {
+      setSelectedFolder(folder);
+      setSelectedSubpath(null);
+    }
+    setSelectedDocIds(new Set());
+  }
+
+  function selectSubpath(subpath) {
+    setSelectedSubpath(subpath);
+    setSelectedDocIds(new Set());
+  }
+
+  function selectCategory(catId) {
+    setSelectedCategory((prev) => (prev === catId ? null : catId));
+    setSelectedDocIds(new Set());
+  }
 
   // Compute immediate subfolders for current folder view
   const currentBasePrefix = getEffectivePathPrefix(selectedFolder, selectedSubpath);
@@ -165,22 +248,53 @@ export default function App() {
     return Array.from(folderCounts.entries()).map(([name, count]) => ({
       name,
       count,
-      fullSubpath: selectedSubpath ? `${selectedSubpath}/${name}` : name
+      fullSubpath: selectedSubpath ? `${selectedSubpath}/${name}` : name,
     }));
   }, [selectedFolder, selectedSubpath, currentBasePrefix, documents]);
 
-  // Search
-  async function handleSearch(query) {
+  // Filtered and sorted documents for current view
+  const visibleDocuments = useMemo(() => {
+    const filtered = documents.filter((doc) => {
+      if (statusFilter === 'ALL') return true;
+      if (statusFilter === 'PROCESSING') {
+        return doc.status === 'PENDING' || doc.status === 'PROCESSING';
+      }
+      return doc.status === statusFilter;
+    });
+
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      if (sortBy === 'oldest') {
+        return new Date(a.createdAt || 0) - new Date(b.createdAt || 0);
+      }
+      if (sortBy === 'name') {
+        const nameA = (a.title || a.originalFilename || '').toLowerCase();
+        const nameB = (b.title || b.originalFilename || '').toLowerCase();
+        return nameA.localeCompare(nameB);
+      }
+      if (sortBy === 'size') {
+        return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+      }
+      // newest default
+      return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+    });
+    return sorted;
+  }, [documents, statusFilter, sortBy]);
+
+  // Search with pagination
+  async function handleSearch(query, page = 0) {
     const q = query !== undefined ? query : searchQuery;
     if (!q || !q.trim()) {
       setSearchResults(null);
+      setSearchPage(0);
       return;
     }
 
     setIsSearching(true);
     try {
-      const result = await api.searchDocuments(q.trim(), selectedCategory);
+      const result = await api.searchDocuments(q.trim(), selectedCategory, page, SEARCH_PAGE_SIZE);
       setSearchResults(result);
+      setSearchPage(page);
       setError(null);
     } catch (err) {
       setError(err.message || 'Search failed');
@@ -192,6 +306,21 @@ export default function App() {
   function clearSearch() {
     setSearchQuery('');
     setSearchResults(null);
+    setSearchPage(0);
+  }
+
+  async function handleOpenSearchResult(hit) {
+    const existing = documents.find((d) => d.id === hit.id);
+    if (existing) {
+      setSelectedDoc(existing);
+      return;
+    }
+    try {
+      const fullDoc = await api.getDocument(hit.id);
+      setSelectedDoc(fullDoc);
+    } catch {
+      setSelectedDoc(hit);
+    }
   }
 
   // Selection handlers
@@ -205,11 +334,10 @@ export default function App() {
   }
 
   function handleSelectAll() {
-    const displayedDocs = searchResults ? searchResults.items : documents;
-    if (displayedDocs.length > 0 && displayedDocs.every((d) => selectedDocIds.has(d.id))) {
+    if (visibleDocuments.length > 0 && visibleDocuments.every((d) => selectedDocIds.has(d.id))) {
       setSelectedDocIds(new Set());
     } else {
-      setSelectedDocIds(new Set(displayedDocs.map((d) => d.id)));
+      setSelectedDocIds(new Set(visibleDocuments.map((d) => d.id)));
     }
   }
 
@@ -248,7 +376,21 @@ export default function App() {
     }
   }
 
-  // Single document category update
+  // Single document actions
+  async function handleRenameDocument(docId, newTitle) {
+    const updated = await api.renameDocument(docId, newTitle);
+    setDocuments((prev) => prev.map((d) => (d.id === docId ? { ...d, ...updated } : d)));
+    if (selectedDoc && selectedDoc.id === docId) {
+      setSelectedDoc((prev) => ({ ...prev, ...updated }));
+    }
+    if (searchResults) {
+      setSearchResults((prev) => ({
+        ...prev,
+        items: prev.items.map((i) => (i.id === docId ? { ...i, title: updated.title } : i)),
+      }));
+    }
+  }
+
   async function handleUpdateCategory(docId, catId) {
     try {
       const updated = await api.updateDocumentCategory(docId, catId);
@@ -292,7 +434,6 @@ export default function App() {
     }
   }
 
-  // Document actions
   async function handleDownload(id, filename) {
     try {
       await api.downloadDocument(id, filename);
@@ -317,12 +458,14 @@ export default function App() {
           totalHits: Math.max(0, prev.totalHits - 1),
         }));
       }
-      const [updatedCats, updatedFlds] = await Promise.all([
+      const [updatedCats, updatedFlds, updatedStats] = await Promise.all([
         api.getCategories(),
-        api.getFolders()
+        api.getFolders(),
+        api.getStats(),
       ]);
       setCategories(updatedCats);
       setFolders(updatedFlds);
+      setStats(updatedStats);
     } catch (err) {
       setError('Delete failed: ' + err.message);
     }
@@ -337,10 +480,23 @@ export default function App() {
     }
   }
 
+  async function handleRetryFailed() {
+    setRetryingFailed(true);
+    try {
+      await api.reindexAll(true);
+      await loadData(true);
+    } catch (err) {
+      setError('Failed to queue failed documents for reindexing: ' + err.message);
+    } finally {
+      setRetryingFailed(false);
+    }
+  }
+
   function handleLogout() {
     api.logout();
     setUsername(null);
     setDocuments([]);
+    setStats(null);
     setSearchResults(null);
     setSelectedCategory(null);
     setSelectedFolder(null);
@@ -348,19 +504,23 @@ export default function App() {
     setSelectedDocIds(new Set());
   }
 
-  // Summary statistics
-  const totalDocs = documents.length;
-  const indexedDocs = documents.filter((d) => d.status === 'INDEXED').length;
-  const processingDocs = documents.filter(
-    (d) => d.status === 'PROCESSING' || d.status === 'PENDING'
-  ).length;
-  const totalStorage = documents.reduce((sum, d) => sum + (d.sizeBytes || 0), 0);
+  // Vault-wide summary statistics (falls back to current view while initial stats load)
+  const totalDocs = stats ? stats.totalDocuments : documents.length;
+  const indexedDocs = stats ? stats.indexedDocuments : documents.filter((d) => d.status === 'INDEXED').length;
+  const processingDocs = stats
+    ? stats.processingDocuments
+    : documents.filter((d) => d.status === 'PROCESSING' || d.status === 'PENDING').length;
+  const failedDocs = stats ? stats.failedDocuments : documents.filter((d) => d.status === 'FAILED').length;
+  const totalStorage = stats
+    ? stats.totalStorageBytes
+    : documents.reduce((sum, d) => sum + (d.sizeBytes || 0), 0);
 
   const selectedCategoryObj = categories.find((c) => c.id === selectedCategory);
-  const isAllSelected = documents.length > 0 && documents.every((d) => selectedDocIds.has(d.id));
+  const isAllSelected = visibleDocuments.length > 0 && visibleDocuments.every((d) => selectedDocIds.has(d.id));
 
   // Breadcrumb path segments
   const subpathSegments = selectedSubpath ? selectedSubpath.split('/').filter(Boolean) : [];
+  const totalSearchPages = searchResults ? Math.max(1, Math.ceil(searchResults.totalHits / (searchResults.size || SEARCH_PAGE_SIZE))) : 1;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col selection:bg-indigo-500 selection:text-white font-sans">
@@ -376,7 +536,12 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
         {!username ? (
-          <AuthModal onAuthSuccess={() => setUsername(getStoredUsername())} />
+          <AuthModal
+            onAuthSuccess={() => {
+              setLoading(true);
+              setUsername(getStoredUsername());
+            }}
+          />
         ) : (
           <div className="space-y-6">
             {/* Error Banner */}
@@ -406,7 +571,11 @@ export default function App() {
                   Instant Full-Text Search
                 </h1>
                 <p className="text-xs text-slate-400 mt-1">
-                  Search across extracted document content, titles, and filenames with highlighted snippets.
+                  Search across extracted document content, titles, and filenames with highlighted snippets. Press{' '}
+                  <kbd className="px-1.5 py-0.5 text-[10px] font-mono bg-slate-800 border border-slate-700 rounded text-slate-300">/</kbd>{' '}
+                  or{' '}
+                  <kbd className="px-1.5 py-0.5 text-[10px] font-mono bg-slate-800 border border-slate-700 rounded text-slate-300">Ctrl+K</kbd>{' '}
+                  to focus.
                 </p>
               </div>
 
@@ -414,20 +583,21 @@ export default function App() {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  handleSearch();
+                  handleSearch(searchQuery, 0);
                 }}
                 className="mt-4 flex items-center gap-2 max-w-2xl"
               >
                 <div className="relative flex-1">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
                   <input
+                    ref={searchInputRef}
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder={
                       selectedCategoryObj
                         ? `Search within ${selectedCategoryObj.name}...`
-                        : "Search inside PDF, DOCX, TXT content, titles..."
+                        : 'Search inside PDF, DOCX, TXT content, titles...'
                     }
                     className="w-full bg-slate-950/90 border border-slate-700/80 rounded-xl pl-10 pr-10 py-2.5 text-sm text-white placeholder-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 transition shadow-inner"
                   />
@@ -476,10 +646,29 @@ export default function App() {
 
               <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80">
                 <div className="flex items-center justify-between text-slate-400 text-xs mb-1">
-                  <span>In Processing</span>
-                  <RefreshCw className={`w-4 h-4 text-amber-400 ${processingDocs > 0 ? 'animate-spin' : ''}`} />
+                  <span>{failedDocs > 0 ? 'Processing / Failed' : 'In Processing'}</span>
+                  {failedDocs > 0 ? (
+                    <AlertTriangle className="w-4 h-4 text-rose-400" />
+                  ) : (
+                    <RefreshCw className={`w-4 h-4 text-amber-400 ${processingDocs > 0 ? 'animate-spin' : ''}`} />
+                  )}
                 </div>
-                <p className="text-xl font-bold text-amber-400">{processingDocs}</p>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xl font-bold text-amber-400">
+                    {processingDocs}
+                    {failedDocs > 0 && <span className="text-rose-400 text-sm ml-1.5">/ {failedDocs} failed</span>}
+                  </p>
+                  {failedDocs > 0 && (
+                    <button
+                      onClick={handleRetryFailed}
+                      disabled={retryingFailed}
+                      title="Re-queue all failed documents"
+                      className="text-[11px] px-2 py-0.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 transition disabled:opacity-50"
+                    >
+                      {retryingFailed ? 'Queuing...' : 'Retry'}
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80">
@@ -498,11 +687,7 @@ export default function App() {
                 {/* All Documents */}
                 <div>
                   <button
-                    onClick={() => {
-                      setSelectedFolder(null);
-                      setSelectedSubpath(null);
-                      setSelectedCategory(null);
-                    }}
+                    onClick={selectAllDocuments}
                     className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium transition ${
                       selectedFolder === null && selectedCategory === null
                         ? 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/30'
@@ -540,15 +725,7 @@ export default function App() {
                         return (
                           <button
                             key={folder.pathPrefix}
-                            onClick={() => {
-                              if (isFolderSelected) {
-                                setSelectedFolder(null);
-                                setSelectedSubpath(null);
-                              } else {
-                                setSelectedFolder(folder);
-                                setSelectedSubpath(null);
-                              }
-                            }}
+                            onClick={() => selectFolder(folder)}
                             className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
                               isFolderSelected
                                 ? 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/30'
@@ -655,7 +832,7 @@ export default function App() {
                             }`}
                           >
                             <button
-                              onClick={() => setSelectedCategory(isCatSelected ? null : cat.id)}
+                              onClick={() => selectCategory(cat.id)}
                               className="flex-1 flex items-center gap-2 truncate text-left"
                             >
                               <span
@@ -724,19 +901,44 @@ export default function App() {
                         </button>
                       </div>
                     ) : (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                        {searchResults.items.map((hit) => (
-                          <SearchResultCard
-                            key={hit.id}
-                            hit={hit}
-                            onSelect={(h) => {
-                              const original = documents.find((d) => d.id === h.id) || h;
-                              setSelectedDoc(original);
-                            }}
-                            onDownload={handleDownload}
-                          />
-                        ))}
-                      </div>
+                      <>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          {searchResults.items.map((hit) => (
+                            <SearchResultCard
+                              key={hit.id}
+                              hit={hit}
+                              onSelect={handleOpenSearchResult}
+                              onDownload={handleDownload}
+                            />
+                          ))}
+                        </div>
+
+                        {totalSearchPages > 1 && (
+                          <div className="flex items-center justify-between pt-2 border-t border-slate-800/80 text-xs text-slate-400">
+                            <span>
+                              Page {searchPage + 1} of {totalSearchPages}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                onClick={() => handleSearch(searchQuery, searchPage - 1)}
+                                disabled={searchPage === 0 || isSearching}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 disabled:opacity-40 transition"
+                              >
+                                <ChevronLeft className="w-3.5 h-3.5" />
+                                <span>Previous</span>
+                              </button>
+                              <button
+                                onClick={() => handleSearch(searchQuery, searchPage + 1)}
+                                disabled={searchPage + 1 >= totalSearchPages || isSearching}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 disabled:opacity-40 transition"
+                              >
+                                <span>Next</span>
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 ) : (
@@ -750,6 +952,7 @@ export default function App() {
                           onClick={() => {
                             setSelectedFolder(null);
                             setSelectedSubpath(null);
+                            setSelectedDocIds(new Set());
                           }}
                           className={`hover:text-white transition ${
                             !selectedFolder ? 'font-semibold text-white' : ''
@@ -762,7 +965,7 @@ export default function App() {
                           <>
                             <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
                             <button
-                              onClick={() => setSelectedSubpath(null)}
+                              onClick={() => selectSubpath(null)}
                               className={`hover:text-white transition ${
                                 !selectedSubpath ? 'font-semibold text-white' : ''
                               }`}
@@ -779,7 +982,7 @@ export default function App() {
                             <React.Fragment key={partialPath}>
                               <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
                               <button
-                                onClick={() => setSelectedSubpath(partialPath)}
+                                onClick={() => selectSubpath(partialPath)}
                                 className={`hover:text-white transition ${
                                   isLast ? 'font-semibold text-white' : ''
                                 }`}
@@ -797,12 +1000,12 @@ export default function App() {
                             style={{
                               backgroundColor: `${selectedCategoryObj.color || '#6366f1'}20`,
                               color: selectedCategoryObj.color || '#a5b4fc',
-                              border: `1px solid ${selectedCategoryObj.color || '#6366f1'}40`
+                              border: `1px solid ${selectedCategoryObj.color || '#6366f1'}40`,
                             }}
                           >
                             <span>Category: {selectedCategoryObj.name}</span>
                             <button
-                              onClick={() => setSelectedCategory(null)}
+                              onClick={() => selectCategory(selectedCategoryObj.id)}
                               className="hover:opacity-100 opacity-70 p-0.5"
                             >
                               <X className="w-3 h-3" />
@@ -831,7 +1034,7 @@ export default function App() {
                           {subfolders.map((sub) => (
                             <button
                               key={sub.fullSubpath}
-                              onClick={() => setSelectedSubpath(sub.fullSubpath)}
+                              onClick={() => selectSubpath(sub.fullSubpath)}
                               className="flex items-center justify-between p-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-slate-700 text-xs transition text-left group"
                             >
                               <div className="flex items-center gap-2 min-w-0">
@@ -847,9 +1050,9 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Bulk Selection Toolbar */}
-                    <div className="px-4 py-2.5 bg-slate-900/80 border border-slate-800 rounded-xl flex items-center justify-between text-xs flex-wrap gap-2 select-none">
-                      <div className="flex items-center gap-3">
+                    {/* Bulk Selection, Status Filter & Sort Toolbar */}
+                    <div className="px-4 py-2.5 bg-slate-900/80 border border-slate-800 rounded-xl flex items-center justify-between text-xs flex-wrap gap-3 select-none">
+                      <div className="flex items-center gap-3 flex-wrap">
                         <button
                           onClick={handleSelectAll}
                           className="flex items-center gap-1.5 text-slate-300 hover:text-white transition"
@@ -864,59 +1067,99 @@ export default function App() {
 
                         {selectedDocIds.size > 0 && (
                           <span className="font-mono text-indigo-400 font-medium">
-                            {selectedDocIds.size} of {documents.length} selected
+                            {selectedDocIds.size} of {visibleDocuments.length} selected
                           </span>
                         )}
+
+                        {/* Status Filter Pills */}
+                        <div className="flex items-center gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800/80">
+                          {[
+                            { id: 'ALL', label: 'All' },
+                            { id: 'INDEXED', label: 'Indexed' },
+                            { id: 'PROCESSING', label: 'Processing' },
+                            { id: 'FAILED', label: 'Failed' },
+                          ].map((pill) => (
+                            <button
+                              key={pill.id}
+                              onClick={() => setStatusFilter(pill.id)}
+                              className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition ${
+                                statusFilter === pill.id
+                                  ? 'bg-indigo-600/25 text-indigo-300'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {pill.label}
+                            </button>
+                          ))}
+                        </div>
                       </div>
 
-                      {selectedDocIds.size > 0 && (
-                        <div className="flex items-center gap-2">
-                          {/* Bulk Category Dropdown */}
-                          <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
-                            <Tag className="w-3.5 h-3.5 text-slate-400" />
-                            <select
-                              value={bulkCategoryTarget}
-                              disabled={isBulkOperating}
-                              onChange={(e) => handleBulkCategory(e.target.value)}
-                              className="bg-transparent text-slate-200 text-xs focus:outline-none cursor-pointer disabled:opacity-50"
-                            >
-                              <option value="" disabled>
-                                Assign Category...
-                              </option>
-                              <option value="NONE">(Clear Category)</option>
-                              {categories.map((cat) => (
-                                <option key={cat.id} value={cat.id}>
-                                  {cat.name}
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {selectedDocIds.size > 0 ? (
+                          <>
+                            {/* Bulk Category Dropdown */}
+                            <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
+                              <Tag className="w-3.5 h-3.5 text-slate-400" />
+                              <select
+                                value={bulkCategoryTarget}
+                                disabled={isBulkOperating}
+                                onChange={(e) => handleBulkCategory(e.target.value)}
+                                className="bg-transparent text-slate-200 text-xs focus:outline-none cursor-pointer disabled:opacity-50"
+                              >
+                                <option value="" disabled>
+                                  Assign Category...
                                 </option>
-                              ))}
+                                <option value="NONE">(Clear Category)</option>
+                                {categories.map((cat) => (
+                                  <option key={cat.id} value={cat.id}>
+                                    {cat.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            {/* Bulk Delete Button */}
+                            <button
+                              onClick={handleBulkDelete}
+                              disabled={isBulkOperating}
+                              className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-950/40 hover:bg-rose-900/50 text-rose-300 border border-rose-900/50 transition disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Delete</span>
+                            </button>
+
+                            {/* Clear Selection */}
+                            <button
+                              onClick={handleClearSelection}
+                              disabled={isBulkOperating}
+                              title="Clear selection"
+                              className="p-1 text-slate-400 hover:text-white rounded hover:bg-slate-800 transition"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+
+                            {isBulkOperating && (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+                            )}
+                          </>
+                        ) : (
+                          /* Sort Selector */
+                          <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-slate-300">
+                            <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                            <select
+                              value={sortBy}
+                              onChange={(e) => setSortBy(e.target.value)}
+                              aria-label="Sort documents"
+                              className="bg-transparent text-xs text-slate-200 focus:outline-none cursor-pointer"
+                            >
+                              <option value="newest" className="bg-slate-900">Newest first</option>
+                              <option value="oldest" className="bg-slate-900">Oldest first</option>
+                              <option value="name" className="bg-slate-900">Title (A–Z)</option>
+                              <option value="size" className="bg-slate-900">Largest first</option>
                             </select>
                           </div>
-
-                          {/* Bulk Delete Button */}
-                          <button
-                            onClick={handleBulkDelete}
-                            disabled={isBulkOperating}
-                            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-950/40 hover:bg-rose-900/50 text-rose-300 border border-rose-900/50 transition disabled:opacity-50"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>Delete</span>
-                          </button>
-
-                          {/* Clear Selection */}
-                          <button
-                            onClick={handleClearSelection}
-                            disabled={isBulkOperating}
-                            title="Clear selection"
-                            className="p-1 text-slate-400 hover:text-white rounded hover:bg-slate-800 transition"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-
-                          {isBulkOperating && (
-                            <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-                          )}
-                        </div>
-                      )}
+                        )}
+                      </div>
                     </div>
 
                     {/* Documents List / Cards */}
@@ -925,13 +1168,13 @@ export default function App() {
                         <RefreshCw className="w-8 h-8 text-indigo-500 animate-spin mx-auto mb-3" />
                         <p className="text-xs text-slate-400">Loading documents...</p>
                       </div>
-                    ) : documents.length === 0 ? (
+                    ) : visibleDocuments.length === 0 ? (
                       <div className="text-center py-16 bg-slate-900/40 rounded-2xl border border-slate-800">
                         <Inbox className="w-12 h-12 text-slate-600 mx-auto mb-3" />
                         <h3 className="font-semibold text-white text-base">No documents in this view</h3>
                         <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
-                          {selectedFolder || selectedCategory
-                            ? 'No documents matched the active folder or category filter.'
+                          {selectedFolder || selectedCategory || statusFilter !== 'ALL'
+                            ? 'No documents matched the active folder, category, or status filter.'
                             : 'Upload your first document or sync a folder from the desktop daemon.'}
                         </p>
                         <button
@@ -944,7 +1187,7 @@ export default function App() {
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                        {documents.map((doc) => (
+                        {visibleDocuments.map((doc) => (
                           <DocumentCard
                             key={doc.id}
                             doc={doc}
@@ -975,6 +1218,7 @@ export default function App() {
       />
 
       <DocumentDetailModal
+        key={selectedDoc?.id || 'closed'}
         doc={selectedDoc}
         categories={categories}
         isOpen={Boolean(selectedDoc)}
@@ -983,6 +1227,7 @@ export default function App() {
         onReindex={handleReindex}
         onDelete={handleDelete}
         onUpdateCategory={handleUpdateCategory}
+        onRename={handleRenameDocument}
       />
     </div>
   );

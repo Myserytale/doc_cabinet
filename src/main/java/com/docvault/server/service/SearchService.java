@@ -1,6 +1,7 @@
 package com.docvault.server.service;
 
 import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.elasticsearch._types.Refresh;
 import co.elastic.clients.elasticsearch.core.SearchResponse;
 import co.elastic.clients.elasticsearch.core.search.Hit;
 import com.docvault.server.dto.DocumentSearchResponse;
@@ -16,6 +17,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Service
 public class SearchService {
@@ -24,6 +26,7 @@ public class SearchService {
     public static final String INDEX_NAME = "documents";
 
     private final ElasticsearchClient elasticsearchClient;
+    private final AtomicBoolean indexInitialized = new AtomicBoolean(false);
 
     public SearchService(ElasticsearchClient elasticsearchClient) {
         this.elasticsearchClient = elasticsearchClient;
@@ -32,55 +35,74 @@ public class SearchService {
     @PostConstruct
     public void initIndex() {
         try {
-            boolean exists = elasticsearchClient.indices()
-                    .exists(e -> e.index(INDEX_NAME))
-                    .value();
+            ensureIndexInitialized();
+        } catch (Exception e) {
+            log.warn("Elasticsearch index '{}' not ready during startup (will retry lazily): {}", INDEX_NAME, e.getMessage());
+        }
+    }
 
-            if (!exists) {
-                elasticsearchClient.indices().create(c -> c
-                        .index(INDEX_NAME)
-                        .mappings(m -> m
-                                .properties("id", p -> p.keyword(k -> k))
-                                .properties("userId", p -> p.keyword(k -> k))
-                                .properties("title", p -> p.text(t -> t
-                                        .fields("keyword", k -> k.keyword(kw -> kw.ignoreAbove(256)))
-                                ))
-                                .properties("originalFilename", p -> p.text(t -> t
-                                        .fields("keyword", k -> k.keyword(kw -> kw.ignoreAbove(256)))
-                                ))
-                                .properties("mimeType", p -> p.keyword(k -> k))
-                                .properties("sizeBytes", p -> p.long_(l -> l))
-                                .properties("checksum", p -> p.keyword(k -> k))
-                                .properties("categoryId", p -> p.keyword(k -> k))
-                                .properties("categoryName", p -> p.keyword(k -> k))
-                                .properties("content", p -> p.text(t -> t))
-                                .properties("createdAt", p -> p.date(d -> d))
-                        )
-                );
-                log.info("Created Elasticsearch index '{}' successfully", INDEX_NAME);
-            } else {
-                log.info("Elasticsearch index '{}' already exists", INDEX_NAME);
+    public void ensureIndexInitialized() {
+        if (indexInitialized.get()) {
+            return;
+        }
+        synchronized (this) {
+            if (indexInitialized.get()) {
+                return;
             }
             try {
-                elasticsearchClient.indices().putSettings(p -> p
-                        .index(INDEX_NAME)
-                        .settings(s -> s.highlight(h -> h.maxAnalyzedOffset(10_000_000)))
-                );
+                boolean exists = elasticsearchClient.indices()
+                        .exists(e -> e.index(INDEX_NAME))
+                        .value();
+
+                if (!exists) {
+                    elasticsearchClient.indices().create(c -> c
+                            .index(INDEX_NAME)
+                            .mappings(m -> m
+                                    .properties("id", p -> p.keyword(k -> k))
+                                    .properties("userId", p -> p.keyword(k -> k))
+                                    .properties("title", p -> p.text(t -> t
+                                            .fields("keyword", k -> k.keyword(kw -> kw.ignoreAbove(256)))
+                                    ))
+                                    .properties("originalFilename", p -> p.text(t -> t
+                                            .fields("keyword", k -> k.keyword(kw -> kw.ignoreAbove(256)))
+                                    ))
+                                    .properties("mimeType", p -> p.keyword(k -> k))
+                                    .properties("sizeBytes", p -> p.long_(l -> l))
+                                    .properties("checksum", p -> p.keyword(k -> k))
+                                    .properties("categoryId", p -> p.keyword(k -> k))
+                                    .properties("categoryName", p -> p.keyword(k -> k))
+                                    .properties("categoryColor", p -> p.keyword(k -> k))
+                                    .properties("content", p -> p.text(t -> t))
+                                    .properties("createdAt", p -> p.date(d -> d))
+                            )
+                    );
+                    log.info("Created Elasticsearch index '{}' successfully", INDEX_NAME);
+                } else {
+                    log.info("Elasticsearch index '{}' already exists", INDEX_NAME);
+                }
+                try {
+                    elasticsearchClient.indices().putSettings(p -> p
+                            .index(INDEX_NAME)
+                            .settings(s -> s.highlight(h -> h.maxAnalyzedOffset(10_000_000)))
+                    );
+                } catch (Exception e) {
+                    log.warn("Could not update highlight.max_analyzed_offset setting: {}", e.getMessage());
+                }
+                indexInitialized.set(true);
             } catch (Exception e) {
-                log.warn("Could not update highlight.max_analyzed_offset setting: {}", e.getMessage());
+                throw new RuntimeException("Could not verify or create Elasticsearch index '" + INDEX_NAME + "': " + e.getMessage(), e);
             }
-        } catch (Exception e) {
-            log.error("Could not verify or create Elasticsearch index '{}': {}", INDEX_NAME, e.getMessage());
         }
     }
 
     public void indexDocument(IndexedDocument doc) {
         try {
+            ensureIndexInitialized();
             elasticsearchClient.index(i -> i
                     .index(INDEX_NAME)
                     .id(doc.getId())
                     .document(doc)
-                    .refresh(co.elastic.clients.elasticsearch._types.Refresh.True)
+                    .refresh(Refresh.True)
             );
             log.info("Document {} indexed into Elasticsearch", doc.getId());
         } catch (Exception e) {
@@ -90,8 +112,16 @@ public class SearchService {
     }
 
     public void updateDocumentCategory(String documentId, String categoryId, String categoryName) {
+        updateDocumentMetadata(documentId, null, categoryId, categoryName);
+    }
+
+    public void updateDocumentMetadata(String documentId, String title, String categoryId, String categoryName) {
         try {
+            ensureIndexInitialized();
             Map<String, Object> doc = new HashMap<>();
+            if (title != null) {
+                doc.put("title", title);
+            }
             doc.put("categoryId", categoryId);
             doc.put("categoryName", categoryName);
 
@@ -99,12 +129,12 @@ public class SearchService {
                     .index(INDEX_NAME)
                     .id(documentId)
                     .doc(doc)
-                    .refresh(co.elastic.clients.elasticsearch._types.Refresh.True),
+                    .refresh(Refresh.True),
                     Map.class
             );
-            log.info("Updated category for document {} in Elasticsearch to {}", documentId, categoryName);
+            log.info("Updated metadata for document {} in Elasticsearch", documentId);
         } catch (Exception e) {
-            log.warn("Could not update document category in Elasticsearch for id {}: {}", documentId, e.getMessage());
+            log.warn("Could not update document metadata in Elasticsearch for id {}: {}", documentId, e.getMessage());
         }
     }
 
@@ -113,7 +143,7 @@ public class SearchService {
             elasticsearchClient.delete(d -> d
                     .index(INDEX_NAME)
                     .id(documentId)
-                    .refresh(co.elastic.clients.elasticsearch._types.Refresh.True)
+                    .refresh(Refresh.True)
             );
             log.info("Deleted document {} from Elasticsearch", documentId);
         } catch (Exception e) {
@@ -127,6 +157,7 @@ public class SearchService {
 
     public DocumentSearchResponse searchDocuments(UUID userId, String query, UUID categoryId, int page, int size) {
         try {
+            ensureIndexInitialized();
             int validPage = Math.max(0, page);
             int validSize = Math.max(1, size);
             int from = validPage * validSize;

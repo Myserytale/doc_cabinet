@@ -1,5 +1,5 @@
 import React from 'react';
-import { Shield, Upload, LogOut, User, Search, RefreshCw } from 'lucide-react';
+import { Shield, Upload, LogOut, RefreshCw } from 'lucide-react';
 
 export function Navbar({ username, onOpenUpload, onLogout, onRefresh, isRefreshing }) {
   return (
@@ -14,7 +14,7 @@ export function Navbar({ username, onOpenUpload, onLogout, onRefresh, isRefreshi
             <div className="flex items-center gap-2">
               <span className="font-bold text-lg text-white tracking-tight">DocVault</span>
               <span className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-                v2.0
+                v2.1
               </span>
             </div>
             <p className="text-xs text-slate-400 hidden sm:block">Secure Document & Full-Text Search</p>

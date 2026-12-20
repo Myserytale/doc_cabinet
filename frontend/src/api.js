@@ -41,6 +41,16 @@ async function request(url, options = {}) {
   return response;
 }
 
+async function parseErrorMessage(res, fallback) {
+  try {
+    const data = await res.json();
+    return data.error || data.message || data.detail || fallback;
+  } catch {
+    const text = await res.text();
+    return text || fallback;
+  }
+}
+
 export const api = {
   async register(username, email, password) {
     const res = await fetch('/api/auth/register', {
@@ -49,15 +59,7 @@ export const api = {
       body: JSON.stringify({ username, email, password }),
     });
     if (!res.ok) {
-      let errMsg = 'Registration failed';
-      try {
-        const data = await res.json();
-        errMsg = data.error || data.message || data.detail || errMsg;
-      } catch {
-        const text = await res.text();
-        if (text) errMsg = text;
-      }
-      throw new Error(errMsg);
+      throw new Error(await parseErrorMessage(res, 'Registration failed'));
     }
     return res.json();
   },
@@ -69,15 +71,7 @@ export const api = {
       body: JSON.stringify({ username, password }),
     });
     if (!res.ok) {
-      let errMsg = 'Invalid username or password';
-      try {
-        const data = await res.json();
-        errMsg = data.error || data.message || data.detail || errMsg;
-      } catch {
-        const text = await res.text();
-        if (text) errMsg = text;
-      }
-      throw new Error(errMsg);
+      throw new Error(await parseErrorMessage(res, 'Invalid username or password'));
     }
     const data = await res.json();
     setAuthSession(data.jwt, username);
@@ -86,6 +80,19 @@ export const api = {
 
   logout() {
     clearAuthSession();
+  },
+
+  async getStats() {
+    const res = await request('/api/documents/stats');
+    if (!res.ok) throw new Error('Failed to load document statistics');
+    return res.json();
+  },
+
+  async checkChecksum(checksum) {
+    const params = new URLSearchParams({ checksum });
+    const res = await request(`/api/documents/check-checksum?${params.toString()}`);
+    if (!res.ok) return { exists: false };
+    return res.json();
   },
 
   async listDocuments(categoryId = null, sourcePathPrefix = null) {
@@ -117,8 +124,7 @@ export const api = {
       body: JSON.stringify({ name, color }),
     });
     if (!res.ok) {
-      const err = await res.text();
-      throw new Error(err || 'Failed to create category');
+      throw new Error(await parseErrorMessage(res, 'Failed to create category'));
     }
     return res.json();
   },
@@ -128,10 +134,21 @@ export const api = {
       method: 'DELETE',
     });
     if (!res.ok && res.status !== 204) {
-      const err = await res.text();
-      throw new Error(err || 'Failed to delete category');
+      throw new Error(await parseErrorMessage(res, 'Failed to delete category'));
     }
     return true;
+  },
+
+  async renameDocument(documentId, title) {
+    const res = await request(`/api/documents/${documentId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    });
+    if (!res.ok) {
+      throw new Error(await parseErrorMessage(res, 'Failed to rename document'));
+    }
+    return res.json();
   },
 
   async updateDocumentCategory(documentId, categoryId = null) {
@@ -141,8 +158,7 @@ export const api = {
       body: JSON.stringify({ categoryId }),
     });
     if (!res.ok) {
-      const err = await res.text();
-      throw new Error(err || 'Failed to update category');
+      throw new Error(await parseErrorMessage(res, 'Failed to update category'));
     }
     return res.json();
   },
@@ -154,8 +170,7 @@ export const api = {
       body: JSON.stringify({ documentIds, categoryId }),
     });
     if (!res.ok) {
-      const err = await res.text();
-      throw new Error(err || 'Bulk category assignment failed');
+      throw new Error(await parseErrorMessage(res, 'Bulk category assignment failed'));
     }
     return res.json();
   },
@@ -167,8 +182,7 @@ export const api = {
       body: JSON.stringify({ documentIds }),
     });
     if (!res.ok) {
-      const err = await res.text();
-      throw new Error(err || 'Bulk delete failed');
+      throw new Error(await parseErrorMessage(res, 'Bulk delete failed'));
     }
     return res.json();
   },
@@ -188,24 +202,19 @@ export const api = {
 
     const res = await request(`/api/documents/search?${params.toString()}`);
     if (!res.ok) {
-      let errMsg = 'Search request failed';
-      try {
-        const data = await res.json();
-        errMsg = data.error || data.message || errMsg;
-      } catch {
-        const text = await res.text();
-        if (text) errMsg = text;
-      }
-      throw new Error(errMsg);
+      throw new Error(await parseErrorMessage(res, 'Search request failed'));
     }
     return res.json();
   },
 
-  async uploadDocument(file, title) {
+  async uploadDocument(file, title, checksum = null) {
     const formData = new FormData();
     formData.append('file', file);
     if (title && title.trim()) {
       formData.append('title', title.trim());
+    }
+    if (checksum) {
+      formData.append('checksum', checksum);
     }
 
     const res = await request('/api/documents', {
@@ -214,10 +223,19 @@ export const api = {
     });
 
     if (!res.ok) {
-      const err = await res.text();
-      throw new Error(err || 'Upload failed');
+      throw new Error(await parseErrorMessage(res, 'Upload failed'));
     }
     return res.json();
+  },
+
+  async fetchDocumentBlob(id) {
+    const res = await request(`/api/documents/${id}/download?inline=true`);
+    if (!res.ok) throw new Error('Failed to load file preview');
+    const blob = await res.blob();
+    return {
+      blob,
+      mimeType: res.headers.get('content-type') || blob.type || 'application/octet-stream',
+    };
   },
 
   async downloadDocument(id, filename) {
@@ -239,8 +257,7 @@ export const api = {
       method: 'DELETE',
     });
     if (!res.ok && res.status !== 204) {
-      const err = await res.text();
-      throw new Error(err || 'Failed to delete document');
+      throw new Error(await parseErrorMessage(res, 'Failed to delete document'));
     }
     return true;
   },
@@ -253,5 +270,16 @@ export const api = {
       throw new Error('Reindexing request failed');
     }
     return true;
+  },
+
+  async reindexAll(failedOnly = false) {
+    const params = new URLSearchParams({ failedOnly: String(failedOnly) });
+    const res = await request(`/api/documents/reindex-all?${params.toString()}`, {
+      method: 'POST',
+    });
+    if (!res.ok && res.status !== 202) {
+      throw new Error('Bulk reindexing request failed');
+    }
+    return res.json();
   },
 };

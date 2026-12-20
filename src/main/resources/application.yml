@@ -9,13 +9,13 @@ spring:
     driver-class-name: org.postgresql.Driver
 
   jpa:
+    open-in-view: false
     hibernate:
       ddl-auto: validate
     show-sql: false
     properties:
       hibernate:
         format_sql: false
-        dialect: org.hibernate.dialect.PostgreSQLDialect
 
   flyway:
     enabled: true
@@ -24,12 +24,21 @@ spring:
     user: ${SPRING_FLYWAY_USER:${spring.datasource.username}}
     password: ${SPRING_FLYWAY_PASSWORD:${spring.datasource.password}}
 
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+
+  servlet:
+    multipart:
+      max-file-size: 50MB
+      max-request-size: 50MB
+
 server:
   port: ${PORT:8080}
-
-spring.servlet.multipart:
-  max-file-size: 50MB
-  max-request-size: 50MB
+  shutdown: graceful
+  compression:
+    enabled: true
+    mime-types: application/json,text/html,text/xml,text/plain,text/css,application/javascript
+    min-response-size: 1024
 
 jwt:
   secret: ${JWT_SECRET:thisIsADefaultSecretKeyWithAtLeast32Characters}
@@ -48,3 +57,5 @@ docvault:
     location: ${DOCVAULT_STORAGE_LOCATION:./data/storage}
   elasticsearch:
     uris: ${DOCVAULT_ELASTICSEARCH_URIS:http://localhost:9200}
+  processing:
+    recover-on-startup: ${DOCVAULT_RECOVER_ON_STARTUP:true}

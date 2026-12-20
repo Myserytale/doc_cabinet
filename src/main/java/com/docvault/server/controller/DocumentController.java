@@ -11,7 +11,8 @@ import com.docvault.server.repository.UserRepository;
 import com.docvault.server.service.DocumentProcessingService;
 import com.docvault.server.service.SearchService;
 import com.docvault.server.service.StorageService;
-import org.springframework.core.io.InputStreamResource;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -22,7 +23,8 @@ import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.OffsetDateTime;
 import java.util.*;
 
@@ -55,6 +57,41 @@ public class DocumentController {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
         String username = ((UserDetails) auth.getPrincipal()).getUsername();
         return userRepository.findByUsername(username).orElseThrow();
+    }
+
+    public record DocumentStatsDto(
+            long totalDocuments,
+            long indexedDocuments,
+            long processingDocuments,
+            long failedDocuments,
+            long totalStorageBytes
+    ) {}
+
+    @GetMapping("/stats")
+    public ResponseEntity<DocumentStatsDto> getStats() {
+        User user = getCurrentUser();
+        List<Object[]> statusRows = documentRepository.countByStatusForUser(user.getId());
+
+        long total = 0;
+        long indexed = 0;
+        long processing = 0;
+        long failed = 0;
+
+        for (Object[] row : statusRows) {
+            String status = (String) row[0];
+            long count = ((Number) row[1]).longValue();
+            total += count;
+            if ("INDEXED".equals(status)) {
+                indexed += count;
+            } else if ("PENDING".equals(status) || "PROCESSING".equals(status)) {
+                processing += count;
+            } else if ("FAILED".equals(status)) {
+                failed += count;
+            }
+        }
+
+        long totalBytes = documentRepository.sumSizeBytesByUserId(user.getId());
+        return ResponseEntity.ok(new DocumentStatsDto(total, indexed, processing, failed, totalBytes));
     }
 
     @GetMapping("/check-checksum")
@@ -121,12 +158,7 @@ public class DocumentController {
     @GetMapping("/folders")
     public ResponseEntity<List<FolderDto>> getFolders() {
         User user = getCurrentUser();
-        List<Document> docs = documentRepository.findByUserId(user.getId());
-
-        List<String> paths = docs.stream()
-                .map(Document::getSourcePath)
-                .filter(p -> p != null && !p.isBlank())
-                .toList();
+        List<String> paths = documentRepository.findSourcePathsByUserId(user.getId());
 
         long webUploadsCount = documentRepository.countByUserIdAndSourcePathIsNull(user.getId());
         if (paths.isEmpty()) {
@@ -139,22 +171,24 @@ public class DocumentController {
         String commonPrefix = findCommonPrefix(paths);
         Map<String, FolderAccumulator> folderMap = new LinkedHashMap<>();
 
-        for (Document doc : docs) {
-            String sp = doc.getSourcePath();
-            if (sp == null || sp.isBlank()) {
-                continue;
-            }
-
+        for (String sp : paths) {
             String rel = (commonPrefix != null && !commonPrefix.isEmpty() && sp.startsWith(commonPrefix))
                     ? sp.substring(commonPrefix.length())
                     : sp;
             while (rel.startsWith("/")) rel = rel.substring(1);
 
             int slashIndex = rel.indexOf('/');
-            String topFolder = slashIndex > 0 ? rel.substring(0, slashIndex) : (rel.isEmpty() ? "Root" : rel);
-            String folderPrefix = (commonPrefix != null && !commonPrefix.isEmpty())
-                    ? (commonPrefix.endsWith("/") ? commonPrefix + topFolder : commonPrefix + "/" + topFolder)
-                    : "/" + topFolder;
+            final String topFolder;
+            final String folderPrefix;
+            if (slashIndex > 0) {
+                topFolder = rel.substring(0, slashIndex);
+                folderPrefix = (commonPrefix != null && !commonPrefix.isEmpty())
+                        ? (commonPrefix.endsWith("/") ? commonPrefix + topFolder : commonPrefix + "/" + topFolder)
+                        : "/" + topFolder;
+            } else {
+                topFolder = "Root";
+                folderPrefix = (commonPrefix != null && !commonPrefix.isEmpty()) ? commonPrefix : "/";
+            }
 
             folderMap.computeIfAbsent(topFolder, k -> new FolderAccumulator(k, folderPrefix)).increment();
         }
@@ -217,12 +251,21 @@ public class DocumentController {
             } else {
                 docs = documentRepository.findByUserIdAndSourcePathIsNullOrderByCreatedAtDesc(user.getId());
             }
-        } else if (categoryId != null && sourcePathPrefix != null && !sourcePathPrefix.isBlank()) {
-            docs = documentRepository.findByUserIdAndCategoryIdAndSourcePathStartingWithOrderByCreatedAtDesc(user.getId(), categoryId, sourcePathPrefix);
+        } else if (sourcePathPrefix != null && !sourcePathPrefix.isBlank()) {
+            String normalizedPrefix = sourcePathPrefix.length() > 1 && sourcePathPrefix.endsWith("/")
+                    ? sourcePathPrefix.substring(0, sourcePathPrefix.length() - 1)
+                    : sourcePathPrefix;
+            String prefixWithSlash = normalizedPrefix.endsWith("/") ? normalizedPrefix : normalizedPrefix + "/";
+
+            if (categoryId != null) {
+                docs = documentRepository.findByUserIdAndCategoryIdAndFolderPrefixOrderByCreatedAtDesc(
+                        user.getId(), categoryId, normalizedPrefix, prefixWithSlash);
+            } else {
+                docs = documentRepository.findByUserIdAndFolderPrefixOrderByCreatedAtDesc(
+                        user.getId(), normalizedPrefix, prefixWithSlash);
+            }
         } else if (categoryId != null) {
             docs = documentRepository.findByUserIdAndCategoryIdOrderByCreatedAtDesc(user.getId(), categoryId);
-        } else if (sourcePathPrefix != null && !sourcePathPrefix.isBlank()) {
-            docs = documentRepository.findByUserIdAndSourcePathStartingWithOrderByCreatedAtDesc(user.getId(), sourcePathPrefix);
         } else {
             docs = documentRepository.findByUserIdOrderByCreatedAtDesc(user.getId());
         }
@@ -238,6 +281,40 @@ public class DocumentController {
                 .orElse(ResponseEntity.notFound().build());
     }
 
+    public record PatchDocumentRequest(String title) {}
+
+    @PatchMapping("/{id}")
+    public ResponseEntity<?> patchDocument(@PathVariable UUID id, @RequestBody(required = false) PatchDocumentRequest request) {
+        User user = getCurrentUser();
+        Document document = documentRepository.findByIdAndUserId(id, user.getId()).orElse(null);
+        if (document == null) {
+            return ResponseEntity.notFound().build();
+        }
+
+        if (request == null || request.title() == null || request.title().trim().isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Title cannot be empty"));
+        }
+
+        String trimmedTitle = request.title().trim();
+        if (trimmedTitle.length() > 255) {
+            return ResponseEntity.badRequest().body(Map.of("error", "Title must be at most 255 characters"));
+        }
+
+        document.setTitle(trimmedTitle);
+        document.setUpdatedAt(OffsetDateTime.now());
+        Document saved = documentRepository.save(document);
+
+        Category category = saved.getCategory();
+        searchService.updateDocumentMetadata(
+                saved.getId().toString(),
+                saved.getTitle(),
+                category != null ? category.getId().toString() : null,
+                category != null ? category.getName() : null
+        );
+
+        return ResponseEntity.ok(DocumentDto.from(saved));
+    }
+
     @GetMapping("/search")
     public ResponseEntity<DocumentSearchResponse> searchDocuments(
             @RequestParam(value = "q", required = false) String query,
@@ -250,7 +327,9 @@ public class DocumentController {
     }
 
     @GetMapping("/{id}/download")
-    public ResponseEntity<?> downloadDocument(@PathVariable UUID id) {
+    public ResponseEntity<?> downloadDocument(
+            @PathVariable UUID id,
+            @RequestParam(value = "inline", defaultValue = "false") boolean inline) {
         User user = getCurrentUser();
         Document document = documentRepository.findByIdAndUserId(id, user.getId()).orElse(null);
 
@@ -259,12 +338,27 @@ public class DocumentController {
         }
 
         try {
-            InputStream is = storageService.getFile(document.getStoragePath());
-            InputStreamResource resource = new InputStreamResource(is);
+            Path filePath = storageService.getFilePath(document.getStoragePath());
+            FileSystemResource resource = new FileSystemResource(filePath);
+
+            String filename = document.getOriginalFilename() != null ? document.getOriginalFilename() : "document";
+            boolean isSimpleAscii = filename.chars().allMatch(c -> c >= 0x20 && c <= 0x7E && c != '"' && c != '\\');
+            ContentDisposition.Builder cdBuilder = inline ? ContentDisposition.inline() : ContentDisposition.attachment();
+            ContentDisposition contentDisposition = isSimpleAscii
+                    ? cdBuilder.filename(filename).build()
+                    : cdBuilder.filename(filename, StandardCharsets.UTF_8).build();
+
+            MediaType mediaType;
+            try {
+                mediaType = MediaType.parseMediaType(document.getMimeType());
+            } catch (IllegalArgumentException ex) {
+                mediaType = MediaType.APPLICATION_OCTET_STREAM;
+            }
 
             return ResponseEntity.ok()
-                    .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + document.getOriginalFilename() + "\"")
-                    .contentType(MediaType.parseMediaType(document.getMimeType()))
+                    .header(HttpHeaders.CONTENT_DISPOSITION, contentDisposition.toString())
+                    .contentType(mediaType)
+                    .contentLength(document.getSizeBytes())
                     .body(resource);
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Error downloading file: " + e.getMessage());
@@ -401,7 +495,35 @@ public class DocumentController {
             return ResponseEntity.notFound().build();
         }
 
+        document.setStatus("PENDING");
+        document.setErrorMessage(null);
+        document.setUpdatedAt(OffsetDateTime.now());
+        documentRepository.save(document);
+
         documentProcessingService.processDocumentAsync(document.getId());
         return ResponseEntity.accepted().body("Reindexing triggered for document " + id);
+    }
+
+    @PostMapping("/reindex-all")
+    public ResponseEntity<?> reindexAllDocuments(
+            @RequestParam(value = "failedOnly", defaultValue = "false") boolean failedOnly) {
+        User user = getCurrentUser();
+        List<Document> docs = failedOnly
+                ? documentRepository.findByUserIdAndStatus(user.getId(), "FAILED")
+                : documentRepository.findByUserId(user.getId());
+
+        OffsetDateTime now = OffsetDateTime.now();
+        for (Document doc : docs) {
+            doc.setStatus("PENDING");
+            doc.setErrorMessage(null);
+            doc.setUpdatedAt(now);
+        }
+        documentRepository.saveAll(docs);
+
+        for (Document doc : docs) {
+            documentProcessingService.processDocumentAsync(doc.getId());
+        }
+
+        return ResponseEntity.accepted().body(Map.of("queued", docs.size()));
     }
 }

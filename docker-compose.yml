@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-docvaultpassword}
       POSTGRES_DB: ${POSTGRES_DB:-docvault}
     ports:
-      - "5432:5432"
+      - "${DB_BIND_IP:-127.0.0.1}:5432:5432"
     volumes:
       - db-data:/var/lib/postgresql/data
     restart: unless-stopped
@@ -23,9 +23,10 @@ services:
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false
+      - xpack.ml.enabled=false
       - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
     ports:
-      - "9200:9200"
+      - "${ES_BIND_IP:-127.0.0.1}:9200:9200"
     volumes:
       - es-data:/usr/share/elasticsearch/data
     restart: unless-stopped
@@ -42,6 +43,7 @@ services:
     image: docvault:latest
     container_name: docvault-app
     restart: unless-stopped
+    stop_grace_period: 30s
     ports:
       - "${PORT:-8080}:8080"
     volumes:
@@ -53,6 +55,12 @@ services:
       DOCVAULT_STORAGE_LOCATION: /data/storage
       DOCVAULT_ELASTICSEARCH_URIS: http://elasticsearch:9200
       JWT_SECRET: ${JWT_SECRET:-thisIsADefaultSecretKeyWithAtLeast32Characters}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/actuator/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
     depends_on:
       db:
         condition: service_healthy

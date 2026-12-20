@@ -46,11 +46,16 @@ public class StorageService {
         }
     }
 
-    public InputStream getFile(String objectName) {
+    public Path getFilePath(String objectName) {
         Path filePath = resolveAndVerify(objectName);
         if (!Files.exists(filePath)) {
             throw new RuntimeException("File not found: " + objectName);
         }
+        return filePath;
+    }
+
+    public InputStream getFile(String objectName) {
+        Path filePath = getFilePath(objectName);
         try {
             return Files.newInputStream(filePath);
         } catch (IOException e) {

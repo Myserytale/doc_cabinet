@@ -1,6 +1,31 @@
 import React from 'react';
-import { Download, Eye, Sparkles, FileText } from 'lucide-react';
+import { Download, Eye, Sparkles } from 'lucide-react';
 import { formatBytes, formatDate, getFileTypeBadge } from '../utils';
+
+function renderHighlightedSnippet(snippet) {
+  if (!snippet) return null;
+  const parts = [];
+  const regex = /<mark>(.*?)<\/mark>/g;
+  let lastIndex = 0;
+  let match;
+  let key = 0;
+
+  while ((match = regex.exec(snippet)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(
+        <React.Fragment key={key++}>{snippet.slice(lastIndex, match.index)}</React.Fragment>
+      );
+    }
+    parts.push(<mark key={key++}>{match[1]}</mark>);
+    lastIndex = regex.lastIndex;
+  }
+
+  if (lastIndex < snippet.length) {
+    parts.push(<React.Fragment key={key++}>{snippet.slice(lastIndex)}</React.Fragment>);
+  }
+
+  return parts;
+}
 
 export function SearchResultCard({ hit, onSelect, onDownload }) {
   const badge = getFileTypeBadge(hit.mimeType, hit.originalFilename);
@@ -50,15 +75,22 @@ export function SearchResultCard({ hit, onSelect, onDownload }) {
         </div>
       </div>
 
-      {/* Highlights / Snippets from Elasticsearch */}
+      {/* Category badge */}
+      {hit.categoryName && (
+        <div className="mt-2">
+          <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+            {hit.categoryName}
+          </span>
+        </div>
+      )}
+
+      {/* Highlights / Snippets from Elasticsearch (XSS-safe React rendering) */}
       {hit.highlights && hit.highlights.length > 0 && (
         <div className="mt-3 p-2.5 rounded-lg bg-slate-950 border border-slate-800/80 space-y-1.5 text-xs text-slate-300">
           {hit.highlights.map((snippet, idx) => (
-            <div
-              key={idx}
-              className="line-clamp-2 text-slate-300 font-sans"
-              dangerouslySetInnerHTML={{ __html: `...${snippet}...` }}
-            />
+            <div key={idx} className="line-clamp-2 text-slate-300 font-sans">
+              ...{renderHighlightedSnippet(snippet)}...
+            </div>
           ))}
         </div>
       )}
